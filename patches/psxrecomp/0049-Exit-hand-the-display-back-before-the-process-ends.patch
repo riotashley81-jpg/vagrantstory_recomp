@@ -1,0 +1,67 @@
+From 6f67ceaf00e7a555a2236ea1131f76c1d8080031 Mon Sep 17 00:00:00 2001
+From: riotashley81-jpg <riotashley81@gmail.com>
+Date: Tue, 3 Nov 2026 22:03:36 +0100
+Subject: [PATCH] Exit: hand the display back before the process ends
+
+Every window-close path (X, Alt+F4, netplay exit) called shutdown_runtime()
+and then std::exit(0), so the GL/Vulkan context, the fullscreen window and
+SDL were only torn down by process exit. Windows then cleaned up after a
+fullscreen surface that vanished with the process, and with HDR on that
+left the desktop's SDR content dim until HDR was toggled.
+
+shutdown_runtime() now ends with release_game_display(): hide the window,
+leave fullscreen, shut the renderer down, destroy the window, SDL_Quit().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/main.cpp | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index d30b598c..9bd61e56 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -3910,6 +3910,32 @@ static const char* netplay_start_failure(int nrc, const PsxNetplayConfig& cfg) {
+     return why;
+ }
+ 
++/* Give the screen back before the process ends. Every window-close path
++ * calls shutdown_runtime() and then std::exit(), so the GL/Vulkan context,
++ * the window and SDL itself used to be torn down only by process exit: SDL
++ * never took the window out of fullscreen or restored the display mode, and
++ * Windows was left to clean up after a fullscreen surface that vanished with
++ * the process. With HDR on, that cleanup can leave the desktop's SDR content
++ * dim until HDR is switched off and on. Hide the window, leave fullscreen,
++ * shut the renderer down and destroy the window in order, then SDL_Quit().
++ * Safe to run more than once: the normal return path calls it again via
++ * its own (now no-op) teardown. */
++static void release_game_display(void) {
++    if (sdl_window) {
++        SDL_HideWindow(sdl_window);
++        if (s_window_fullscreen.mode)
++            (void)psx_window_fullscreen_set(sdl_window, &s_window_fullscreen, 0);
++    }
++    if (g_vk_active) { vk_renderer_shutdown(); g_vk_active = false; }
++    if (g_gl_active) { gl_renderer_shutdown(); g_gl_active = false; }
++    if (sdl_texture) { SDL_DestroyTexture(sdl_texture); sdl_texture = nullptr; }
++    if (sdl_renderer) { SDL_DestroyRenderer(sdl_renderer); sdl_renderer = nullptr; }
++    if (sdl_window) { SDL_DestroyWindow(sdl_window); sdl_window = nullptr; }
++    if (s_headless_gl_window) { SDL_DestroyWindow(s_headless_gl_window); s_headless_gl_window = nullptr; }
++    s_window_fullscreen = {};
++    SDL_Quit();
++}
++
+ static void shutdown_runtime(void) {
+     psx_local_mouse_clear();
+     /* (sljit removed 2026-07-15: overlay_compile_worker_stop joined the
+@@ -3933,6 +3959,7 @@ static void shutdown_runtime(void) {
+     if (s_drc_ready) { rab_free(&s_drc); s_drc_ready = false; }
+     close_controller();
+     debug_server_shutdown();
++    release_game_display();
+ }
+ 
+ /* Tear down the game window/GL/audio after a lobby soft-return. Leaves SDL
+-- 
+2.55.0.windows.5
+
