@@ -52,6 +52,10 @@ static void vs_widescreen_activate(void) {
     /* Each card wipes in and out one scanline at a time; stretch the wipe
      * across the wide frame too. */
     gpu_ws_set_row_wipe(1);
+    /* Location pictures (a still image in 64x15 sprite cells, e.g. Duke
+     * Bardorba's manor) leave the margins showing the sky gradient drawn
+     * behind them; reflect the picture into the margins instead. */
+    gpu_ws_set_edge_mirror_pictures(1);
     /* Render 16 native pixels past each side edge and crop them at present:
      * Smooth motion's in-between frames then have real picture where the
      * moved camera uncovers the screen edge, instead of a seam. */

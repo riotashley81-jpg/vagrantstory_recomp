@@ -1,0 +1,170 @@
+From 6177eabbdd732348f264dcb35d8b8b727fb0c0fe Mon Sep 17 00:00:00 2001
+From: riotashley81-jpg <riotashley81@gmail.com>
+Date: Tue, 3 Nov 2026 23:17:17 +0100
+Subject: [PATCH] Widescreen: mirror a sprite-grid still picture into the wide
+ margins
+
+Opt-in gpu_ws_set_edge_mirror_pictures. A full-screen still built from a
+grid of neutral CLUT sprites (Vagrant Story's location pictures, 64x15
+cells) left the native-wide margins showing whatever was drawn behind it.
+The picture's cells are now reflected across the display's left and right
+edges into the margins, in 2-pixel strips that darken toward the outer
+edge. The picture is recognised from the previous drawn frame as a CLUT
+whose sprites reach both display edges on at least 8 rows, so lettering
+laid over it stays out of the margins.
+
+Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+---
+ runtime/include/gpu.h |   4 ++
+ runtime/src/gpu.c     | 113 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 117 insertions(+)
+
+diff --git a/runtime/include/gpu.h b/runtime/include/gpu.h
+index 932007f0..a189f038 100644
+--- a/runtime/include/gpu.h
++++ b/runtime/include/gpu.h
+@@ -291,6 +291,10 @@ void gpu_ws_set_black_edge_rects(int on);
+  * as opaque black 1-pixel lines and 1-pixel-high lettering sprites in
+  * 64-pixel segments) across the wide frame. Default off. */
+ void gpu_ws_set_row_wipe(int on);
++/* Native-wide opt-in: a full-screen still picture made of a grid of neutral
++ * sprites is reflected across the display's left and right edges into the
++ * margins, darkening toward the outer edge. Default off. */
++void gpu_ws_set_edge_mirror_pictures(int on);
+ 
+ /* Native-wide (mode 2) on a game frame. ws_nw_extra() is the total width the
+  * frame grows by, in display pixels (the present path widens the display read
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index ccc896f5..2303d8d6 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -5768,6 +5768,118 @@ static void ws_black_edge_sprite(int32_t x, int32_t y, int w, int h,
+     gr_draw_flat_rect(px, py, (int)(b - a), h, 0);
+ }
+ 
++/* Title opt-in (gpu_ws_set_edge_mirror_pictures): a full-screen still picture
++ * built from a grid of neutral sprites (Vagrant Story's location pictures are
++ * 5 columns of 64x15 cells) leaves the native-wide margins showing whatever
++ * was drawn behind it. Reflect the picture's cells across the display's left
++ * and right edges into the margins, darkening toward the outer edge, so the
++ * scene carries on past the 4:3 frame. A picture is a CLUT whose sprites
++ * reach both edges of the display on many rows in one frame; lettering laid
++ * over it (its own CLUT, never a full row) is left alone. Recognised one
++ * frame late, as each row's left edge cell is drawn last. */
++#define WS_MIRROR_ROWS      64
++#define WS_MIRROR_MIN_ROWS  8
++#define WS_MIRROR_STRIP     2
++static int ws_mirror_pictures = 0;
++static uint32_t ws_mirror_scan_frame = UINT32_MAX;
++static int ws_mirror_scan_n = 0;
++static struct { uint16_t clut; int32_t y; uint8_t edges; } ws_mirror_scan[WS_MIRROR_ROWS];
++static int ws_mirror_found = 0;
++static uint16_t ws_mirror_clut = 0;
++void gpu_ws_set_edge_mirror_pictures(int on) { ws_mirror_pictures = on ? 1 : 0; }
++
++/* Close the previous drawn frame's scan: its picture CLUT, if any, is the one
++ * mirrored in this frame. */
++static void ws_mirror_finish_scan(void) {
++    ws_mirror_found = 0;
++    for (int i = 0; i < ws_mirror_scan_n; i++) {
++        if (ws_mirror_scan[i].edges != 3) continue;
++        int rows = 0;
++        for (int k = 0; k < ws_mirror_scan_n; k++)
++            rows += ws_mirror_scan[k].clut == ws_mirror_scan[i].clut &&
++                    ws_mirror_scan[k].edges == 3;
++        if (rows >= WS_MIRROR_MIN_ROWS) {
++            ws_mirror_clut = ws_mirror_scan[i].clut;
++            ws_mirror_found = 1;
++            break;
++        }
++    }
++    ws_mirror_scan_n = 0;
++}
++
++static void ws_mirror_note_edges(uint16_t clut, int32_t y, int edges) {
++    uint32_t frame = (uint32_t)s_frame_count;
++    if (frame != ws_mirror_scan_frame) {
++        ws_mirror_finish_scan();
++        ws_mirror_scan_frame = frame;
++    }
++    if (!edges) return;
++    for (int i = 0; i < ws_mirror_scan_n; i++)
++        if (ws_mirror_scan[i].clut == clut && ws_mirror_scan[i].y == y) {
++            ws_mirror_scan[i].edges |= (uint8_t)edges;
++            return;
++        }
++    if (ws_mirror_scan_n == WS_MIRROR_ROWS) return;
++    ws_mirror_scan[ws_mirror_scan_n].clut = clut;
++    ws_mirror_scan[ws_mirror_scan_n].y = y;
++    ws_mirror_scan[ws_mirror_scan_n].edges = (uint8_t)edges;
++    ws_mirror_scan_n++;
++}
++
++/* Draw the reflection of [x, x+w) about the display edge `edge`, clipped to
++ * the margin [lo, hi), as narrow strips that darken with distance from it. */
++static void ws_mirror_strips(int32_t x, int32_t y, int w, int h, int u0, int v0,
++                             uint16_t clut_x, uint16_t clut_y, int32_t edge,
++                             int32_t lo, int32_t hi, int32_t off, int shade) {
++    int32_t a = 2 * edge - x - w, b = 2 * edge - x;
++    if (a < lo) a = lo;
++    if (b > hi) b = hi;
++    if (b <= a || off <= 0) return;
++    if (draw_area_out_rect(a + draw_offset_x, y + draw_offset_y, (int)(b - a), h))
++        return;
++    /* A mirrored rect's U runs one texel low, as for a flipped sprite. */
++    u0 -= 1;
++    for (int32_t s = a; s < b; s += WS_MIRROR_STRIP) {
++        int32_t e = s + WS_MIRROR_STRIP < b ? s + WS_MIRROR_STRIP : b;
++        int32_t d = (s < edge ? edge - s : e - edge) - WS_MIRROR_STRIP / 2;
++        if (d > off) d = off;
++        if (d < 0) d = 0;
++        int level = (128 - (int)(80 * d / off)) * shade / 128;
++        setup_textured_draw((uint32_t)level * 0x010101u, 0, 0);
++        gr_draw_textured_rect_scaled(s + draw_offset_x, y + draw_offset_y,
++                                     (int)(e - s), h,
++                                     u0 + (int)(2 * edge - s - x), v0,
++                                     u0 + (int)(2 * edge - e - x), v0 + h,
++                                     clut_x, clut_y, current_texpage());
++    }
++}
++
++static void ws_mirror_picture_sprite(int32_t x, int32_t y, int w, int h,
++                                     int u0, int v0, uint16_t clut,
++                                     uint32_t color24, int semi_trans) {
++    /* Neutral shading only (a picture fading in or out darkens all three),
++     * and CLUT texels: 15-bit sprites are copies of the frame itself. */
++    int shade = (int)(color24 & 0xFFu);
++    if (!ws_mirror_pictures || semi_trans || w <= 0 ||
++        color24 != (uint32_t)shade * 0x010101u || texpage_colors >= 2)
++        return;
++    if (!ws_native_wide_active() || draw_area_wide_x_margin() <= 0) return;
++    int32_t X = ws_disp_x(), W = ws_disp_w(), off = ws_nw_offset();
++    int32_t soff = ws_nw_surface_offset();
++    int edges = 0;
++    if (x <= X && x + w > X) edges |= 1;
++    if (x + w >= X + W && x < X + W) edges |= 2;
++    ws_mirror_note_edges(clut, y, edges);
++    if (!ws_mirror_found || clut != ws_mirror_clut) return;
++    uint16_t clut_x = (clut & 0x3F) * 16, clut_y = (clut >> 6) & 0x1FF;
++    if (x < X + soff)
++        ws_mirror_strips(x, y, w, h, u0, v0, clut_x, clut_y, X,
++                         X - soff, X, off, shade);
++    if (x + w > X + W - soff)
++        ws_mirror_strips(x, y, w, h, u0, v0, clut_x, clut_y, X + W,
++                         X + W, X + W + soff, off, shade);
++}
++
+ /* Execute mono rectangle (GP0 0x60-0x63) */
+ static void gp0_exec_mono_rect(void) {
+     int semi_trans = (gp0_cmd_buf[0] >> 25) & 1;
+@@ -5854,6 +5966,7 @@ static void gp0_exec_textured_rect(void) {
+     if (h > 511)  h = 511;
+     if (ws_row_wipe_sprite(&x0, &u0, &w, y0, h, color24)) return;
+     ws_black_edge_sprite(x0, y0, w, h, color24, semi_trans);
++    ws_mirror_picture_sprite(x0, y0, w, h, u0, v0, clut, color24, semi_trans);
+     ws_clear_tagged_rect_reveal(y0 + draw_offset_y, h);
+ 
+     const WsTag *tile_tag = ws_screen_tag();
+-- 
+2.55.0.windows.5
+
