@@ -336,11 +336,32 @@ static void fr_vblank(void) {
     fr_collect_late(s_fr.cpu, slack > 0.0 ? (uint32_t)slack : 0u, 0);
 }
 
+/* An actor drawn twice in one scene draw: func_800AEF94 draws an actor with
+ * unk17FD set a second time, its position nudged by unk6F4 and view->unk4
+ * changed (the lit copy behind a character in close-ups, its rim light).
+ * Both draws compute bones into the same actor->bones, so only the first is
+ * tracked; the second follows it, keeping the offset the game gave it. */
+#define FR_MAX_DRAWN 32u
+typedef struct FrDrawn {
+    uint32_t actor, n;
+    PSXMotionMatrix game[ACTOR_MAX_BONES];    /* the first draw's own bones */
+    PSXMotionMatrix placed[ACTOR_MAX_BONES];  /* ... and what the pass wrote */
+    uint8_t has_placed[ACTOR_MAX_BONES];
+} FrDrawn;
+static FrDrawn s_drawn[FR_MAX_DRAWN];
+static uint32_t s_ndrawn;
+
+static void fr_place_bone(uint32_t actor, uint32_t i, const PSXMotionMatrix* m) {
+    psx_motion_write_matrix(actor + ACTOR_BONES + 32u * i, m, 1);
+    psx_motion_write_matrix(VS_DRAW_BONES + 32u * i, m, 1);
+}
+
 /* Scene draw start. In the real frame: keep the machine as the draw finds
  * it. In our replay: place what the draw code reads part of the way to the
  * next tick. */
 static void fr_draw_start(struct CPUState* cpu, uint32_t address) {
     (void)address;
+    s_ndrawn = 0;
     if (!g_psx_render_pass_active) {
         s_fr.cpu = cpu;
         fr_collect_late(cpu, FR_WORKER_WAIT_MS, 1);
@@ -371,19 +392,48 @@ static void fr_actor_bones(struct CPUState* cpu, uint32_t address) {
     if (cpu->gpr[5] != actor + ACTOR_BONES) return;
     uint32_t n = psx_mod_read_byte(actor);
     if (n > ACTOR_MAX_BONES) n = ACTOR_MAX_BONES;
+    const int placing = s_fr.values && s_fr.in_pass;
+    const int tracking = !s_fr.values && !g_psx_render_pass_active && s_fr.motion;
+    FrDrawn* first = NULL;
+    for (uint32_t k = 0; k < s_ndrawn; k++)
+        if (s_drawn[k].actor == actor) first = &s_drawn[k];
+    if (first) {
+        /* A repeat draw: the first draw's placement moved by what this
+         * draw differs from the first in the game's own bones. */
+        if (!placing) return;
+        for (uint32_t i = 0; i < n && i < first->n; i++) {
+            if (!first->has_placed[i]) continue;
+            const uint32_t bone = actor + ACTOR_BONES + 32u * i;
+            PSXMotionMatrix own, m;
+            psx_motion_read_matrix(bone, &own);
+            m = first->placed[i];
+            if (memcmp(own.r, first->game[i].r, sizeof own.r) != 0) memcpy(m.r, own.r, sizeof m.r);
+            for (uint32_t c = 0; c < 3; c++) m.t[c] += own.t[c] - first->game[i].t[c];
+            fr_place_bone(actor, i, &m);
+        }
+        return;
+    }
+    if (s_ndrawn < FR_MAX_DRAWN) {
+        first = &s_drawn[s_ndrawn++];
+        first->actor = actor;
+        first->n = n;
+    }
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t bone = actor + ACTOR_BONES + 32u * i;
-        if (s_fr.values) {
-            if (s_fr.in_pass) {
-                const PSXMotionValue* v = fr_find_value(PSX_MOTION_MATRIX, bone);
-                if (v) {
-                    PSXMotionValue d = *v;
-                    psx_motion_write_value(v);
-                    d.addr = VS_DRAW_BONES + 32u * i;
-                    psx_motion_write_value(&d);
-                }
+        if (placing) {
+            const PSXMotionValue* v = fr_find_value(PSX_MOTION_MATRIX, bone);
+            if (first) {
+                psx_motion_read_matrix(bone, &first->game[i]);
+                first->has_placed[i] = v != NULL;
             }
-        } else if (!g_psx_render_pass_active && s_fr.motion) {
+            if (v) {
+                PSXMotionMatrix m;
+                for (uint32_t c = 0; c < 9; c++) m.r[c] = (int16_t)v->v[c];
+                for (uint32_t c = 0; c < 3; c++) m.t[c] = v->v[9 + c];
+                fr_place_bone(actor, i, &m);
+                if (first) first->placed[i] = m;
+            }
+        } else if (tracking) {
             psx_motion_track(s_fr.motion, PSX_MOTION_MATRIX, bone,
                              psx_motion_identity(actor, i, n));
         }
