@@ -91,7 +91,7 @@ cmake -S $Root -B $BuildDir -G Ninja `
     -DCMAKE_BUILD_TYPE=Release `
     -DPSX_DEBUG_TOOLS=OFF `
     -DVS_PGXP_HOOKS=ON `
-    -DPSXRECOMP_DISC_CODE=$discCodeFlag `
+    "-DPSXRECOMP_DISC_CODE=$discCodeFlag" `
     -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON
 if ($LASTEXITCODE -ne 0) { Fail "CMake configure failed" }
 
