@@ -3,7 +3,7 @@ id = "vs.enhancement.framerate"
 version = "1.0.0"
 name = "60 FPS (engine)"
 author = "VagrantStoryRecomp"
-description = "Experimental. Draws real in-between frames with the game's own code, with the camera and characters placed between the game's 30 fps ticks. Turn Smooth motion off while using it."
+description = "Experimental, on by default. Draws real in-between frames with the game's own code, with the camera and characters placed between the game's 30 fps ticks. Smooth motion stays off while it is on."
 resolver = "declarative"
 save_compatibility = "shared"
 
@@ -15,7 +15,7 @@ id = "framerate"
 name = "60 FPS (engine)"
 description = "Experimental engine-level in-between frames in the field, battles and cutscenes."
 group = "Visual"
-default_enabled = false
+default_enabled = true
 
 [[option]]
 feature = "framerate"
