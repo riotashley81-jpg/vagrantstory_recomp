@@ -1,0 +1,690 @@
+From 10925d715ddd6be2d3f4c29d946c8fce60044d95 Mon Sep 17 00:00:00 2001
+From: neohyuga <4462186+neohyuga@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:08:47 -0500
+Subject: [PATCH] Linux: POSIX pass worker and a vblank grid from the detected
+ refresh rate
+
+pass_worker.c: port the Windows helper-process protocol to POSIX
+(shm_open/mmap blocks, process-shared semaphores, posix_spawn of
+/proc/self/exe, parent liveness via getppid). PSX_PASS_WORKER_STATS=1 logs
+what the helpers did.
+
+frame_pacing.c / main.cpp: psx_host_vblank_grid on Linux takes the period
+from the refresh rate the runtime detects and the phase from the last swap.
+PSX_LINUX_VBLANK_GRID=0 restores the previous "unknown".
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ runtime/src/frame_pacing.c |  31 +-
+ runtime/src/main.cpp       |   2 +
+ runtime/src/pass_worker.c  | 575 ++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 593 insertions(+), 15 deletions(-)
+
+diff --git a/runtime/src/frame_pacing.c b/runtime/src/frame_pacing.c
+index 9cb7f925..1a34aece 100644
+--- a/runtime/src/frame_pacing.c
++++ b/runtime/src/frame_pacing.c
+@@ -131,6 +131,11 @@ typedef struct PpDwmTiming {   /* DWM_TIMING_INFO */
+ typedef LONG (WINAPI *PpDwmGetTiming)(HWND, PpDwmTiming *);
+ #endif
+ 
++#ifndef _WIN32
++/* Local patch: last swap return (perf ticks), the Linux grid phase. */
++static uint64_t s_linux_vb_anchor;
++extern double psx_host_refresh_hz_now(void);
++#endif
+ int psx_host_vblank_grid(uint64_t *last_vblank, uint64_t *period) {
+ #ifdef _WIN32
+     static PpDwmGetTiming fn;
+@@ -150,9 +155,26 @@ int psx_host_vblank_grid(uint64_t *last_vblank, uint64_t *period) {
+     *period = ti.qpcRefreshPeriod;
+     return 1;
+ #else
+-    (void)last_vblank;
+-    (void)period;
+-    return 0;
++    /* Local patch (Linux): the period comes from the refresh rate the
++     * runtime detects, the phase from the last swap, which vsync aligns
++     * once the presenter locks. PSX_LINUX_VBLANK_GRID=0 restores the
++     * upstream "unknown". */
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char *e = getenv("PSX_LINUX_VBLANK_GRID");
++        enabled = !(e && e[0] == '0');
++    }
++    const double hz = psx_host_refresh_hz_now();
++    if (!enabled || !(hz > 20.0) || !s_linux_vb_anchor) return 0;
++    const uint64_t f = SDL_GetPerformanceFrequency();
++    const uint64_t per = (uint64_t)((double)f / hz + 0.5);
++    if (!per) return 0;
++    uint64_t vb = s_linux_vb_anchor;
++    const uint64_t now = SDL_GetPerformanceCounter();
++    if (now > vb) vb += ((now - vb) / per) * per;
++    *last_vblank = vb;
++    *period = per;
++    return 1;
+ #endif
+ }
+ 
+@@ -175,6 +197,9 @@ void present_pacing_note_deadline(uint64_t deadline) {
+ int present_pacing_json(char *out, int cap, int reset);
+ 
+ void present_pacing_note_swap(void) {
++#ifndef _WIN32
++    s_linux_vb_anchor = SDL_GetPerformanceCounter();
++#endif
+     if (s_pp_on == 0) return;
+     if (s_pp_on < 0) {
+         const char *e = getenv("PSX_PRESENT_PACING");
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index 9bd61e56..b41e30fb 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -1523,6 +1523,8 @@ static_assert((int)PSX_MOD_CONTROLLER_ANALOG ==
+ static_assert((int)PSX_MOD_CONTROLLER_DIGITAL ==
+               (int)PSXRecompV4::PAD_MODE_DIGITAL);
+ static double        g_host_refresh_hz = 0.0;
++/* Local patch: read by the Linux psx_host_vblank_grid (frame_pacing.c). */
++extern "C" double psx_host_refresh_hz_now(void) { return g_host_refresh_hz; }
+ static double        g_host_refresh_max_hz = 0.0;   /* panel maximum (VRR) */
+ static constexpr double PSX_FRAME_PERIOD_MS = 1000.0 / 59.94;
+ static double        g_guest_frame_period_ms = PSX_FRAME_PERIOD_MS;
+diff --git a/runtime/src/pass_worker.c b/runtime/src/pass_worker.c
+index 505113c7..e62db611 100644
+--- a/runtime/src/pass_worker.c
++++ b/runtime/src/pass_worker.c
+@@ -456,28 +456,579 @@ int pass_worker_helper_main(struct CPUState *cpu, const char *name, unsigned lon
+     }
+ }
+ 
+-#else  /* !_WIN32 */
++#else  /* !_WIN32: POSIX port (local patch, vagrantstory Linux build) */
++
++/* Same protocol as the Windows half above: one helper process per slot, a
++ * shared block per helper, a "job" and a "done" signal, job/done sequence
++ * numbers as the source of truth. Windows objects map to POSIX ones:
++ *   named file mapping -> shm_open + mmap (name /psxrecomp_pw_<pid>_<slot>)
++ *   auto-reset events  -> process-shared semaphores in the block (a stale
++ *                         post only makes a wait return early, and the
++ *                         sequence check then waits again, as on Windows)
++ *   CreateProcess      -> posix_spawn of /proc/self/exe with the game's own
++ *                         argv[0] (an AppImage's game folder is found from it)
++ *   parent handle      -> the helper polls getppid() between jobs. */
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <semaphore.h>
++#include <signal.h>
++#include <spawn.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++extern char **environ;
++
++#define PW_MAX_WORKERS 4u
++typedef struct PwBlock {
++    sem_t  ev_job, ev_done;
++    double t_restore_ms, t_run_ms, t_diff_ms;   /* helper: last job, by part */
++    PwShm  shm;
++} PwBlock;
++typedef struct PwSlot {
++    PwBlock *blk;
++    PwShm   *shm;
++    pid_t    child;
++    int      pending;             /* main: a job is out */
++    int      have_result;         /* main: the last job's result is kept */
++    int      unlinked;            /* main: the shm name is removed */
++    long     seq;
++    char     name[96];
++} PwSlot;
++static PwSlot   s_w[PW_MAX_WORKERS];
++static uint32_t s_nworkers;
++static PwBlock *s_blk;              /* helper: its block */
++static PwShm   *s_shm;              /* helper: its block's job area */
++static int      s_helper;           /* this process is the helper */
++static int      s_failed;           /* main: helpers unusable for the session */
++static char     s_launch_game[1024], s_launch_disc[1024];
++static PSXModPassWorkerStats s_stats;
+ 
+ void pass_worker_note_launch(const char *game, const char *disc) {
+-    (void)game; (void)disc;
++    snprintf(s_launch_game, sizeof s_launch_game, "%s", game ? game : "");
++    snprintf(s_launch_disc, sizeof s_launch_disc, "%s", disc ? disc : "");
++}
++
++int psx_mod_pass_worker_is_helper(void) { return s_helper; }
++
++static double pw_now_ms(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
++}
++
++static void pw_deadline(struct timespec *ts, uint32_t ms) {
++    clock_gettime(CLOCK_REALTIME, ts);
++    ts->tv_sec += ms / 1000u;
++    ts->tv_nsec += (long)(ms % 1000u) * 1000000L;
++    if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
++}
++
++static PwBlock *map_block(const char *name, int create) {
++    const int fd = shm_open(name, create ? (O_CREAT | O_EXCL | O_RDWR) : O_RDWR, 0600);
++    if (fd < 0) return NULL;
++    if (create && ftruncate(fd, (off_t)sizeof(PwBlock)) != 0) {
++        close(fd);
++        shm_unlink(name);
++        return NULL;
++    }
++    void *p = mmap(NULL, sizeof(PwBlock), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (p == MAP_FAILED) {
++        if (create) shm_unlink(name);
++        return NULL;
++    }
++    return (PwBlock *)p;
++}
++
++/* Blocks of earlier sessions that ended without cleanup (crash, _Exit). */
++static void remove_stale_blocks(void) {
++    DIR *d = opendir("/dev/shm");
++    if (!d) return;
++    struct dirent *e;
++    while ((e = readdir(d)) != NULL) {
++        unsigned long pid = 0;
++        unsigned slot = 0;
++        if (sscanf(e->d_name, "psxrecomp_pw_%lu_%u", &pid, &slot) != 2) continue;
++        if (pid == 0 || pid == (unsigned long)getpid()) continue;
++        if (kill((pid_t)pid, 0) == 0 || errno == EPERM) continue;   /* still running */
++        char n[300];
++        snprintf(n, sizeof n, "/%s", e->d_name);
++        shm_unlink(n);
++    }
++    closedir(d);
++}
++
++static void unlink_names(void) {
++    for (uint32_t i = 0; i < PW_MAX_WORKERS; i++)
++        if (s_w[i].name[0] && !s_w[i].unlinked) {
++            shm_unlink(s_w[i].name);
++            s_w[i].unlinked = 1;
++        }
++}
++
++/* argv[0] of this process: the AppImage's game folder (and any game folder)
++ * is found from it, so the helper gets the same one. */
++static int own_argv0(char *out, size_t cap) {
++    FILE *f = fopen("/proc/self/cmdline", "rb");
++    if (!f) return 0;
++    const size_t n = fread(out, 1, cap - 1, f);
++    fclose(f);
++    out[n < cap ? n : cap - 1] = '\0';
++    return out[0] != '\0';
++}
++
++/* The environment for the child: ours, minus the names set or cleared here. */
++static char **child_env(char *const set[], int nset) {
++    static const char *drop[] = { "SDL_AUDIODRIVER=", "PSX_OVERLAY_AUTOCOMPILE_OFF=",
++                                  "PSX_OVERLAY_CAPTURES=", "PSX_LOAD_SLOT=" };
++    size_t n = 0;
++    while (environ && environ[n]) n++;
++    char **env = (char **)calloc(n + (size_t)nset + 1, sizeof *env);
++    if (!env) return NULL;
++    size_t k = 0;
++    for (size_t i = 0; i < n; i++) {
++        int skip = 0;
++        for (size_t j = 0; j < sizeof drop / sizeof drop[0]; j++)
++            if (strncmp(environ[i], drop[j], strlen(drop[j])) == 0) { skip = 1; break; }
++        if (!skip) env[k++] = environ[i];
++    }
++    for (int i = 0; i < nset; i++) env[k++] = set[i];
++    env[k] = NULL;
++    return env;
++}
++
++static int start_one(PwSlot *w, uint32_t index, const char *exe, const char *argv0,
++                     const char *state_dir) {
++    snprintf(w->name, sizeof w->name, "/psxrecomp_pw_%lu_%u",
++             (unsigned long)getpid(), (unsigned)index);
++    shm_unlink(w->name);
++    w->unlinked = 0;
++    w->blk = map_block(w->name, 1);
++    if (!w->blk) { w->name[0] = '\0'; return 0; }
++    memset(&w->blk->shm, 0, sizeof w->blk->shm);
++    if (sem_init(&w->blk->ev_job, 1, 0) != 0 || sem_init(&w->blk->ev_done, 1, 0) != 0) {
++        munmap(w->blk, sizeof(PwBlock));
++        shm_unlink(w->name);
++        w->blk = NULL;
++        w->name[0] = '\0';
++        return 0;
++    }
++    w->shm = &w->blk->shm;
++
++    char pid_s[32];
++    snprintf(pid_s, sizeof pid_s, "%lu", (unsigned long)getpid());
++    const char *args[16];
++    int a = 0;
++    args[a++] = argv0;
++    args[a++] = "--no-launcher";
++    args[a++] = "--headless";
++    args[a++] = "--pass-worker";
++    args[a++] = w->name;
++    args[a++] = pid_s;
++    args[a++] = "--memcard-dir";
++    args[a++] = state_dir;
++    args[a++] = "--game";
++    args[a++] = s_launch_game;
++    if (s_launch_disc[0]) { args[a++] = "--disc"; args[a++] = s_launch_disc; }
++    args[a] = NULL;
++
++    /* The helper never plays: no audio device, no capture or compile work,
++     * no save-state load, nothing written next to the game. */
++    static char e_audio[] = "SDL_AUDIODRIVER=dummy";
++    static char e_auto[] = "PSX_OVERLAY_AUTOCOMPILE_OFF=1";
++    char e_caps[1200];
++    snprintf(e_caps, sizeof e_caps, "PSX_OVERLAY_CAPTURES=%s/captures_%u.json",
++             state_dir, (unsigned)index);
++    char *set[] = { e_audio, e_auto, e_caps };
++    char **env = child_env(set, 3);
++    if (!env) return 0;
++
++    char log_path[1200];
++    snprintf(log_path, sizeof log_path, "%s/helper_log_%u.txt", state_dir, (unsigned)index);
++    posix_spawn_file_actions_t fa;
++    posix_spawn_file_actions_init(&fa);
++    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
++    posix_spawn_file_actions_addopen(&fa, 1, log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
++    posix_spawn_file_actions_adddup2(&fa, 1, 2);
++    pid_t pid = 0;
++    const int rc = posix_spawn(&pid, exe, &fa, NULL, (char *const *)args, env);
++    posix_spawn_file_actions_destroy(&fa);
++    free(env);
++    if (rc != 0) {
++        fprintf(stdout, "psxrecomp: render pass worker %u: spawn failed (%s)\n",
++                (unsigned)index, strerror(rc));
++        sem_destroy(&w->blk->ev_job);
++        sem_destroy(&w->blk->ev_done);
++        munmap(w->blk, sizeof(PwBlock));
++        shm_unlink(w->name);
++        w->blk = NULL; w->shm = NULL; w->name[0] = '\0';
++        return 0;
++    }
++    w->child = pid;
++    w->seq = 0;
++    w->pending = 0;
++    w->have_result = 0;
++    return 1;
++}
++
++uint32_t psx_mod_pass_worker_start(uint32_t count) {
++    if (s_helper || s_failed) return 0;
++    if (s_nworkers) return s_nworkers;
++    if (count < 1) count = 1;
++    if (count > PW_MAX_WORKERS) count = PW_MAX_WORKERS;
++    if (!s_job || psx_ram_live_bytes() != PW_RAM_BYTES || pgxp_value_size() > PW_PGXP_VALUE ||
++        !s_launch_game[0]) {
++        s_failed = 1;
++        return 0;
++    }
++    char exe[1024];
++    const ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
++    if (el <= 0) { s_failed = 1; return 0; }
++    exe[el] = '\0';
++    char argv0[1024];
++    if (!own_argv0(argv0, sizeof argv0)) snprintf(argv0, sizeof argv0, "%s", exe);
++    /* One folder for every helper: its memory cards (never written) and its
++     * console output, overwritten per session. */
++    const char *base = getenv("XDG_RUNTIME_DIR");
++    if (!base || !base[0]) base = getenv("TMPDIR");
++    if (!base || !base[0]) base = "/tmp";
++    char state_dir[1024];
++    snprintf(state_dir, sizeof state_dir, "%s/psxrecomp_pass_worker", base);
++    mkdir(state_dir, 0700);
++    remove_stale_blocks();
++    atexit(unlink_names);
++    for (uint32_t i = 0; i < count; i++) {
++        if (!start_one(&s_w[i], i, exe, argv0, state_dir)) break;
++        s_nworkers = i + 1;
++    }
++    if (!s_nworkers) { s_failed = 1; return 0; }
++    fprintf(stdout, "psxrecomp: render pass workers starting: %u helper process(es), "
++            "logs in %s\n", (unsigned)s_nworkers, state_dir);
++    fflush(stdout);
++    s_stats.workers = s_nworkers;
++    return s_nworkers;
++}
++
++/* A helper that exited is out for the session; when it was the last one,
++ * so is the worker and titles go back to in-process passes. */
++static int child_alive(PwSlot *w) {
++    if (!w->child) return 0;
++    int status = 0;
++    const pid_t r = waitpid(w->child, &status, WNOHANG);
++    if (r == 0) return 1;
++    if (r < 0 && errno == ECHILD && kill(w->child, 0) == 0) return 1;  /* reaped elsewhere */
++    if (r == w->child && WIFEXITED(status))
++        fprintf(stdout, "psxrecomp: render pass worker %u exited (code %d)\n",
++                (unsigned)(w - s_w), WEXITSTATUS(status));
++    else if (r == w->child && WIFSIGNALED(status))
++        fprintf(stdout, "psxrecomp: render pass worker %u killed (signal %d)\n",
++                (unsigned)(w - s_w), WTERMSIG(status));
++    else
++        fprintf(stdout, "psxrecomp: render pass worker %u is gone\n", (unsigned)(w - s_w));
++    w->child = 0;
++    w->pending = 0;
++    w->have_result = 0;
++    if (!w->unlinked && w->name[0]) { shm_unlink(w->name); w->unlinked = 1; }
++    {
++        uint32_t alive = 0;
++        for (uint32_t i = 0; i < s_nworkers; i++) alive += s_w[i].child != 0;
++        if (!alive) s_failed = 1;
++    }
++    return 0;
++}
++
++static PwSlot *slot_of(uint32_t slot) {
++    return slot < s_nworkers ? &s_w[slot] : NULL;
++}
++
++/* Once a helper has mapped its block the name is no longer needed. */
++static void note_ready(PwSlot *w) {
++    if (w->shm && w->shm->ready && !w->unlinked && w->name[0]) {
++        shm_unlink(w->name);
++        w->unlinked = 1;
++    }
++}
++
++uint32_t psx_mod_pass_worker_count(void) { return s_failed ? 0 : s_nworkers; }
++
++/* PSX_PASS_WORKER_STATS=1: every 2 s, what the helpers did in that time.
++ * Late = the frame needed the result before the helper finished; failed =
++ * the job could not be done in the helper (job / pages / pgxp limits), and
++ * that image was drawn in-process instead. */
++static struct {
++    int on;
++    double t0, job_ms_sum, job_ms_max, restore_sum, run_sum, diff_sum;
++    uint64_t pages_sum, missed;
++    PSXModPassWorkerStats base;
++} s_rep = { -1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, {0} };
++static void pw_report(void) {
++    if (s_rep.on < 0) {
++        const char *e = getenv("PSX_PASS_WORKER_STATS");
++        s_rep.on = e && e[0] == '1';
++        s_rep.t0 = pw_now_ms();
++        s_rep.base = s_stats;
++    }
++    if (!s_rep.on) return;
++    const double now = pw_now_ms();
++    if (now - s_rep.t0 < 2000.0) return;
++    const double secs = (now - s_rep.t0) / 1000.0;
++    const uint64_t done = s_stats.done - s_rep.base.done;
++    fprintf(stdout,
++            "psxrecomp: pass workers (%.1f s): submitted %llu done %llu missed %llu "
++            "failed %llu (job %llu pages %llu pgxp %llu), job ms avg %.2f max %.2f "
++            "[restore %.2f + game code %.2f + diff %.2f], pages avg %.0f, %.1f jobs/s\n",
++            secs,
++            (unsigned long long)(s_stats.submitted - s_rep.base.submitted),
++            (unsigned long long)done,
++            (unsigned long long)s_rep.missed,
++            (unsigned long long)(s_stats.failed - s_rep.base.failed),
++            (unsigned long long)(s_stats.failed_why[0] - s_rep.base.failed_why[0]),
++            (unsigned long long)(s_stats.failed_why[1] - s_rep.base.failed_why[1]),
++            (unsigned long long)(s_stats.failed_why[2] - s_rep.base.failed_why[2]),
++            done ? s_rep.job_ms_sum / (double)done : 0.0, s_rep.job_ms_max,
++            done ? s_rep.restore_sum / (double)done : 0.0,
++            done ? s_rep.run_sum / (double)done : 0.0,
++            done ? s_rep.diff_sum / (double)done : 0.0,
++            done ? (double)s_rep.pages_sum / (double)done : 0.0,
++            (double)done / secs);
++    fflush(stdout);
++    s_rep.t0 = now;
++    s_rep.base = s_stats;
++    s_rep.job_ms_sum = s_rep.job_ms_max = 0.0;
++    s_rep.restore_sum = s_rep.run_sum = s_rep.diff_sum = 0.0;
++    s_rep.pages_sum = 0;
++    s_rep.missed = 0;
+ }
+-int psx_mod_pass_worker_is_helper(void) { return 0; }
+-uint32_t psx_mod_pass_worker_start(uint32_t count) { (void)count; return 0; }
+-uint32_t psx_mod_pass_worker_count(void) { return 0; }
++
+ int psx_mod_pass_worker_submit(uint32_t slot, const PSXModPassWorkerState *st,
+                                const void *user, uint32_t len) {
+-    (void)slot; (void)st; (void)user; (void)len; return 0;
++    PwSlot *w = slot_of(slot);
++    if (!w || !w->child || s_failed || w->pending || !st || !st->ram || !st->scratchpad ||
++        !st->gpr || !st->gte_data || !st->gte_ctrl || len > PW_USER_BYTES)
++        return 0;
++    if (!child_alive(w)) return 0;
++    PwShm *shm = w->shm;
++    if (!shm->ready) return 0;   /* still starting */
++    note_ready(w);
++    pw_report();
++    w->have_result = 0;
++    memcpy(shm->ram, st->ram, PW_RAM_BYTES);
++    memcpy(shm->spad, st->scratchpad, PW_SPAD_BYTES);
++    shm->dirty_n = dirty_ram_get_bitmap_word_count();
++    if (shm->dirty_n > PW_DIRTY_WORDS) shm->dirty_n = PW_DIRTY_WORDS;
++    for (uint32_t i = 0; i < shm->dirty_n; i++) shm->dirty[i] = dirty_ram_get_bitmap_word(i);
++    memcpy(shm->gpr, st->gpr, sizeof shm->gpr);
++    shm->hi = st->hi;
++    shm->lo = st->lo;
++    memcpy(shm->gte_data, st->gte_data, sizeof shm->gte_data);
++    memcpy(shm->gte_ctrl, st->gte_ctrl, sizeof shm->gte_ctrl);
++    gpu_ws_pass_state_get(&shm->ws);
++    shm->user_len = len;
++    if (len) memcpy(shm->user, user, len);
++    shm->ok = 0;
++    __sync_synchronize();
++    shm->job_seq = ++w->seq;
++    __sync_synchronize();
++    sem_post(&w->blk->ev_job);
++    w->pending = 1;
++    s_stats.submitted++;
++    return 1;
+ }
+-int psx_mod_pass_worker_pending(uint32_t slot) { (void)slot; return 0; }
+-int psx_mod_pass_worker_ready(uint32_t slot) { (void)slot; return 0; }
++
++int psx_mod_pass_worker_pending(uint32_t slot) {
++    PwSlot *w = slot_of(slot);
++    return w ? w->pending : 0;
++}
++
++int psx_mod_pass_worker_ready(uint32_t slot) {
++    PwSlot *w = slot_of(slot);
++    if (!(w && w->child && !s_failed && w->shm && w->shm->ready && child_alive(w))) return 0;
++    note_ready(w);
++    return 1;
++}
++
+ int psx_mod_pass_worker_result(uint32_t slot, uint32_t wait_ms) {
+-    (void)slot; (void)wait_ms; return 0;
++    PwSlot *w = slot_of(slot);
++    if (!w) return 0;
++    if (!w->pending) return w->have_result;
++    PwShm *shm = w->shm;
++    /* A done signal can be left over from an earlier job that finished after
++     * its wait gave up: only the sequence says this job is done. */
++    if (shm->done_seq != w->seq) {
++        const double until = pw_now_ms() + (double)wait_ms;
++        for (;;) {
++            const double now = pw_now_ms();
++            const uint32_t left = now < until ? (uint32_t)(until - now + 0.999) : 0u;
++            int r;
++            if (left) {
++                struct timespec ts;
++                pw_deadline(&ts, left);
++                r = sem_timedwait(&w->blk->ev_done, &ts);
++            } else {
++                r = sem_trywait(&w->blk->ev_done);
++            }
++            const int err = r != 0 ? errno : 0;
++            if (shm->done_seq == w->seq) break;
++            if (r != 0 && err == EINTR) continue;
++            if (r != 0 || left == 0) {
++                (void)child_alive(w);
++                s_stats.late++;
++                if (wait_ms > 0) s_rep.missed++;   /* a real deadline, not a poll */
++                return 0;
++            }
++        }
++    }
++    __sync_synchronize();
++    w->pending = 0;
++    if (!shm->ok) {
++        s_stats.failed++;
++        if (shm->why >= 1 && shm->why <= 3) s_stats.failed_why[shm->why - 1]++;
++        return 0;
++    }
++    s_stats.done++;
++    s_stats.last_job_ms = shm->job_ms;
++    s_rep.job_ms_sum += shm->job_ms;
++    s_rep.restore_sum += w->blk->t_restore_ms;
++    s_rep.run_sum += w->blk->t_run_ms;
++    s_rep.diff_sum += w->blk->t_diff_ms;
++    if (shm->job_ms > s_rep.job_ms_max) s_rep.job_ms_max = shm->job_ms;
++    s_rep.pages_sum += shm->npages;
++    s_stats.last_pages = shm->npages;
++    s_stats.last_pgxp = shm->npgxp;
++    w->have_result = 1;
++    return 1;
++}
++
++int psx_mod_pass_worker_apply(uint32_t slot) {
++    PwSlot *w = slot_of(slot);
++    if (!g_psx_render_pass_active || s_helper || !w || !w->shm || !w->have_result) return 0;
++    const PwShm *shm = w->shm;
++    uint8_t *ram = memory_get_ram_ptr();
++    for (uint32_t i = 0; i < shm->npages; i++)
++        memcpy(ram + (size_t)shm->page_idx[i] * PW_PAGE, shm->pages[i], PW_PAGE);
++    memcpy(memory_get_scratchpad_ptr(), shm->spad_out, PW_SPAD_BYTES);
++    pgxp_pass_import(shm->pgxp_idx, shm->pgxp_val, shm->npgxp);
++    return 1;
+ }
+-int psx_mod_pass_worker_apply(uint32_t slot) { (void)slot; return 0; }
++
+ void psx_mod_pass_worker_get_stats(PSXModPassWorkerStats *out) {
+-    if (out) memset(out, 0, sizeof *out);
++    if (!out) return;
++    *out = s_stats;
++    out->running = 0;
++    for (uint32_t i = 0; i < s_nworkers; i++)
++        if (child_alive(&s_w[i])) out->running++;
++    out->failed_session = s_failed;
+ }
++
++/* ---- helper side ---- */
++static jmp_buf s_jmp;
++static void helper_overrun(void) { longjmp(s_jmp, 1); }
++
++static void helper_job(struct CPUState *cpu) {
++    const double t0 = pw_now_ms();
++    uint8_t *ram = memory_get_ram_ptr();
++    /* Load the main process's RAM and its code-tracking bitmap, then
++     * revalidate code as a savestate load does (boot_state.c). */
++    memcpy(ram, s_shm->ram, PW_RAM_BYTES);
++    dirty_ram_set_bitmap_words(s_shm->dirty, s_shm->dirty_n);
++    overlay_watch_invalidate_after_ram_restore();
++    memcpy(memory_get_scratchpad_ptr(), s_shm->spad, PW_SPAD_BYTES);
++    /* The helper has no window: take the game's widescreen state. */
++    gpu_ws_pass_state_set(&s_shm->ws);
++    const double t_restored = pw_now_ms();
++    double t_ran = t_restored;
++    memcpy(cpu->gpr, s_shm->gpr, sizeof s_shm->gpr);
++    cpu->hi = s_shm->hi;
++    cpu->lo = s_shm->lo;
++    memcpy(cpu->gte_data, s_shm->gte_data, sizeof s_shm->gte_data);
++    memcpy(cpu->gte_ctrl, s_shm->gte_ctrl, sizeof s_shm->gte_ctrl);
++    PsxCycleFreeze freeze;
++    int ok = 0;
++    s_shm->npages = 0;
++    s_shm->npgxp = 0;
++    s_shm->why = 0;
++    if (psx_cycle_freeze_begin(&freeze, PW_WATCHDOG, helper_overrun)) {
++        gte_precision_checkpoint_begin();
++        if (setjmp(s_jmp) == 0) {
++            ok = s_job ? s_job(cpu, s_shm->user, s_shm->user_len) : 0;
++            if (!ok) s_shm->why = 1;
++            t_ran = pw_now_ms();
++        } else {
++            /* Runaway job: the host nesting it left is unknown. Report and
++             * exit; the main process falls back to in-process passes. */
++            extern uint32_t g_debug_current_func_addr, g_debug_last_store_pc;
++            fprintf(stderr, "psxrecomp: pass worker job watchdog pc=0x%08X ra=0x%08X "
++                    "function=0x%08X last_store=0x%08X\n", cpu->pc, cpu->gpr[31],
++                    g_debug_current_func_addr, g_debug_last_store_pc);
++            fflush(stderr);
++            s_shm->ok = 0;
++            s_shm->done_seq = s_shm->job_seq;
++            __sync_synchronize();
++            sem_post(&s_blk->ev_done);
++            _exit(3);
++        }
++        uint32_t np = 0;
++        for (uint32_t p = 0; ok && p < PW_PAGES; p++) {
++            if (memcmp(ram + (size_t)p * PW_PAGE, s_shm->ram + (size_t)p * PW_PAGE, PW_PAGE) == 0)
++                continue;
++            if (np == PW_MAX_PAGES) { ok = 0; s_shm->why = 2; break; }
++            s_shm->page_idx[np] = (uint16_t)p;
++            memcpy(s_shm->pages[np], ram + (size_t)p * PW_PAGE, PW_PAGE);
++            np++;
++        }
++        s_shm->npages = np;
++        memcpy(s_shm->spad_out, memory_get_scratchpad_ptr(), PW_SPAD_BYTES);
++        if (ok) {
++            const uint32_t n = pgxp_pass_export(s_shm->pgxp_idx, s_shm->pgxp_val, PW_MAX_PGXP);
++            if (n == UINT32_MAX) { ok = 0; s_shm->why = 3; }
++            else s_shm->npgxp = n;
++        }
++        gte_precision_checkpoint_rollback();
++        psx_cycle_freeze_end(&freeze);
++    }
++    const double t_end = pw_now_ms();
++    s_shm->job_ms = t_end - t0;
++    s_blk->t_restore_ms = t_restored - t0;
++    s_blk->t_run_ms = t_ran - t_restored;
++    s_blk->t_diff_ms = t_end - t_ran;
++    s_shm->ok = ok;
++}
++
++/* main.cpp --pass-worker: serve jobs until the main process exits. */
+ int pass_worker_helper_main(struct CPUState *cpu, const char *name, unsigned long parent_pid) {
+-    (void)cpu; (void)name; (void)parent_pid; return 2;
++    s_helper = 1;
++    if (!name || !name[0] || pgxp_value_size() > PW_PGXP_VALUE) return 2;
++    if ((unsigned long)getppid() != parent_pid) return 2;
++    s_blk = map_block(name, 0);
++    if (!s_blk) return 2;
++    s_shm = &s_blk->shm;
++    __sync_synchronize();
++    s_shm->ready = 1;
++    fprintf(stdout, "psxrecomp: pass worker %s serving jobs for pid %lu\n", name, parent_pid);
++    fflush(stdout);
++    for (;;) {
++        struct timespec ts;
++        pw_deadline(&ts, 250u);
++        const int r = sem_timedwait(&s_blk->ev_job, &ts);
++        if ((unsigned long)getppid() != parent_pid) return 0;   /* the game exited */
++        if (r != 0) continue;                                  /* timeout or signal */
++        const long seq = s_shm->job_seq;
++        __sync_synchronize();
++        helper_job(cpu);
++        __sync_synchronize();
++        s_shm->done_seq = seq;
++        __sync_synchronize();
++        sem_post(&s_blk->ev_done);
++        /* A job runs with guest time frozen, and this machine runs nothing
++         * else: let one frame of device time pass, as the game's own frame
++         * would, and drop the interrupts it raised. */
++        psx_advance_cycles(g_psx_vblank_cycles);
++        i_stat = 0;
++    }
+ }
+ #endif
+-- 
+2.56.1
+
